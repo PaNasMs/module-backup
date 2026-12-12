@@ -74,7 +74,13 @@ try {
     for (const width of [320, 1440]) {
       const page = await browser.newPage({ viewport: { width, height: 900 } })
       page.on('pageerror', error => errors.push(error.message))
-      page.on('console', message => { if (message.type() === 'error') errors.push(message.text()) })
+      page.on('console', message => { if (message.type() !== 'error') return
+        if (message.location().url.endsWith('/module-api/backup/jobs') && message.text().includes('status of ' + rejection)) return
+        errors.push(message.text()) })
+      const messages = JSON.parse(await readFile(resolve(root, 'frontend/locales', language + '.json'), 'utf8'))
+      let recovery = []
+      const attempts = []
+      let rejection = 0
       const requests = []
       const writes = []
       const unexpected = []
@@ -87,6 +93,12 @@ try {
         if (/\/module-api\/backup\/(repositories|plans)$/.test(url.pathname) && route.request().method() === 'POST') {
           writes.push(route.request().postDataJSON())
           return route.fulfill({ json: { id: 'synthetic-repository' } })
+        }
+        if (url.pathname.endsWith('/module-api/backup/jobs')) {
+          attempts.push(route.request().postDataJSON())
+          if (rejection) return route.fulfill({ status: rejection, json: { error: 'Rejected ' + rejection } })
+          recovery = []
+          return route.fulfill({ json: { id: 'recovery-job' } })
         }
         if (url.pathname.endsWith('/module-api/backup/snapshots')) {
           requests.push(url.searchParams.get('repository'))
@@ -107,9 +119,9 @@ try {
           session: { username: 'operator', role: 'admin' },
           preferences: { language, theme: 'light', taskbar: [], taskbarMobile: [] },
           avatar: {}, wallpaper: {}, notifications: [], jobs: [],
-          modules: { installed: [{ id: 'backup', title: 'Backup', version: '0.1.8', enabled: true, files: { 'ui/index.js': 'fixture' } }] },
+          modules: { installed: [{ id: 'backup', title: 'Backup', version: '0.1.9', enabled: true, files: { 'ui/index.js': 'fixture' } }] },
           state: {
-            workspace: { path: '/workspace' }, plans: [], jobs: [], recovery: [],
+            workspace: { path: '/workspace' }, plans: [], jobs: [], recovery,
             repositories: [
               { id: 'alpha', name: 'alpha', path: '/alpha', provider: 'local' },
               { id: 'beta', name: 'beta', path: '/beta', provider: 'local' },
@@ -271,6 +283,26 @@ try {
         assert.deepEqual(writes, [], 'Cancel and Discard must not submit repository or plan changes')
       }
 
+      for (const [index, status] of [403, 503].entries()) {
+        rejection = status
+        recovery = ['Photos', 'Library']
+        await page.goto(`http://127.0.0.1:15173/backup/recovery?lang=${language}&theme=${width === 320 ? 'dark' : 'light'}`)
+        const notice = page.getByRole('alert').filter({ hasText: 'Photos, Library' })
+        const restart = notice.getByRole('button', { name: messages.recover, exact: true })
+        await restart.press('Enter')
+        await expect.poll(() => attempts.length).toBe(index * 2 + 1)
+        await expect(notice).toContainText('Rejected ' + status)
+        await expect(notice).toContainText(status === 403 ? messages.recoveryAccess : messages.recoveryRetry)
+        await expect(page.getByRole('dialog')).toHaveCount(0)
+        rejection = 0
+        await restart.press('Enter')
+        await expect(page).toHaveURL(/\/backup\/history/)
+        await expect(notice).toHaveCount(0)
+        assert.deepEqual(Object.keys(attempts.at(-1)).sort(), ['kind', 'requestId'])
+        assert.equal(attempts.at(-1).kind, 'recover')
+        assert.match(attempts.at(-1).requestId, /^[0-9a-f]{32}$/)
+        assert.deepEqual(attempts.at(-1), attempts.at(-2))
+      }
       await page.close()
       assert.deepEqual(unexpected, [])
       const coverage = language === 'en' && width === 1440
