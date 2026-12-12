@@ -112,6 +112,8 @@
   "githubHelp": "Use an existing private repository (owner/name). Configuration only, up to 32 MiB encrypted per version. Copies are stored as draft release assets, outside Git history.",
   "restoreApplications": "Recreate applications",
   "restoreApplicationsHelp": "Recreate stopped application copies with their files. They have no network or published ports. Review them in Containers before starting. Original applications are preserved.",
+  "recoveryAccess": "Ask an administrator for access, then try again.",
+  "recoveryRetry": "Check History before trying again.",
   "recover": "Restart interrupted applications",
   "download": "Download restored file",
   "workingDisk": "Working disk",

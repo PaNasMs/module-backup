@@ -44,6 +44,7 @@ function Indicator() {
  const job = query.data?.jobs.find(j => j.status === 'running')
  return job ? <Link to="/backup/history" aria-label={`${tr('title')}: ${tr(job.phase)}`}><Icon path={mdiBackupRestore} /><span>{tr(job.phase)}</span></Link> : null
 }
+const newRequestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 function Page() {
  const [part, setPart] = useRouteTab('/backup', ['plans', 'repositories', 'snapshots', 'history', 'recovery'], 'plans')
  const [params] = useSearchParams()
@@ -64,7 +65,7 @@ function Page() {
  const [sourcePath, setSourcePath] = useState('')
  const [connection, setConnection] = useState('')
  const [confirm, setConfirm] = useState<{ requestId?: string; kind: string; repository?: string; plan?: string; snapshot?: string; path?: string } | null>(null)
- const confirmAction = (body: NonNullable<typeof confirm>) => setConfirm({ ...body, requestId: Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('') })
+ const confirmAction = (body: NonNullable<typeof confirm>) => setConfirm({ ...body, requestId: newRequestId() })
  const repository = params.get('repository') || query.data?.repositories[0]?.id || ''
  const snapshot = params.get('snapshot') || ''
  const folder = params.get('folder') || '/'
@@ -79,7 +80,12 @@ function Page() {
  }
  const refresh = () => { void client.invalidateQueries({ queryKey: key }); void client.invalidateQueries({ queryKey: ['backup-snapshots'] }); void client.invalidateQueries({ queryKey: ['backup-files'] }) }
  const save = useMutation({ mutationFn: () => dialog === 'repository' ? api('repositories', 'POST', repoForm) : api('plans', 'POST', plan), onSuccess: () => { toast(tr('saved')); setDialog(null); setRepoForm({ id: '', name: '', path: '', password: '', create: true, provider: 'local', grant: '' }); refresh() } })
- const run = useMutation({ mutationFn: (body: NonNullable<typeof confirm>) => api('jobs', 'POST', body), onSuccess: () => { toast(tr('accepted')); setConfirm(null); setPart('history'); refresh() } })
+ const run = useMutation({ mutationFn: ({ recoveryKey, ...body }: NonNullable<typeof confirm> & { recoveryKey?: string }) => api('jobs', 'POST', body), onSuccess: () => { toast(tr('accepted')); setConfirm(null); setPart('history'); refresh() } })
+ const recovery = query.data?.recovery ?? []
+ const recoveryKey = JSON.stringify(recovery)
+ const recoveryPending = query.data?.jobs.some(job => job.status === 'running')
+ const recoveryError = run.variables?.recoveryKey === recoveryKey &&
+  !query.data?.jobs.some(job => job.id === run.variables?.requestId) ? run.error : null
  const workspace = useMutation({ mutationFn: (path: string) => api('workspace', 'POST', { path }), onSuccess: () => { toast(tr('saved')); setWorkspacePath(''); setPicker(null); refresh() } })
  const cancel = useMutation({ mutationFn: (id: string) => api(`cancel/${id}`, 'POST'), onSuccess: refresh })
  const snapshots = useQuery({ queryKey: ['backup-snapshots', repository], queryFn: () => api<Snapshot[]>(`snapshots?repository=${encodeURIComponent(repository)}`), enabled: part === 'snapshots' && !!repository && !busy, retry: false })
@@ -120,7 +126,14 @@ function Page() {
   </div></div>
   {query.isPending && <Notice>{tr('loading')}</Notice>}
   {query.error && <Notice error>{tr('unavailable')} {query.error.message}</Notice>}
-  {!!query.data?.recovery.length && <Notice error>{tr('applicationsNeedRecovery')}: {query.data.recovery.join(', ')} <Button type="button" disabled={run.isPending} onClick={() => run.mutate({ kind: 'recover' })}>{tr('recover')}</Button></Notice>}
+  {!!recovery.length && <Notice error>
+   <div className="backup-path">{tr('applicationsNeedRecovery')}: {recovery.join(', ')}</div>
+   {recoveryError && <p className="backup-path">{recoveryError.message} {tr((recoveryError as { status?: number }).status === 403 ? 'recoveryAccess' : 'recoveryRetry')}</p>}
+   <Button type="button" disabled={run.isPending || recoveryPending || query.isError}
+    onClick={() => run.mutate({ kind: 'recover', recoveryKey, requestId: recoveryError ? run.variables?.requestId : newRequestId() })}>
+    {tr(run.isPending && run.variables?.kind === 'recover' ? 'starting' : 'recover')}
+   </Button>
+  </Notice>}
   <div className="section-layout">
    <SectionNav label={tr('title')} tabs={false} value={part} onChange={setPart} items={[
     { id: 'plans', title: tr('plans'), icon: mdiCalendarClockOutline }, { id: 'repositories', title: tr('repositories'), icon: mdiDatabaseOutline },
@@ -177,7 +190,7 @@ function Page() {
   <Dialog.Root open={!!confirm} onOpenChange={open => { if (!open) setConfirm(null) }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><DialogContent className="settings-dialog" variant="compact" intent="confirm" busy={run.isPending} message={tr('starting')}
    header={<><Dialog.Title>{tr(confirm?.kind || 'backup')}</Dialog.Title><Dialog.Description>{tr(confirm?.kind === 'restoreApplications' ? 'restoreApplicationsHelp' : confirm?.kind === 'restore' ? 'restoreHelp' : confirm?.kind === 'check' ? 'checkHelp' : 'runHelp')}</Dialog.Description></>}
    footer={<div className="actions"><Dialog.Close asChild><Button type="button" data-dialog-cancel>{tr('cancel')}</Button></Dialog.Close><Button type="button" className="primary" disabled={run.isPending} onClick={() => confirm && run.mutate(confirm)}>{tr(confirm?.kind || 'backup')}</Button></div>}>
-   <p className="backup-path">{confirm?.path || query.data?.plans.find(p => p.id === confirm?.plan)?.name || query.data?.repositories.find(r => r.id === confirm?.repository)?.name}</p>{confirm?.snapshot && <p>{confirm.snapshot.slice(0, 12)}</p>}{run.error && <Notice error>{run.error.message}</Notice>}
+   <p className="backup-path">{confirm?.path || query.data?.plans.find(p => p.id === confirm?.plan)?.name || query.data?.repositories.find(r => r.id === confirm?.repository)?.name}</p>{confirm?.snapshot && <p>{confirm.snapshot.slice(0, 12)}</p>}{run.variables?.kind !== 'recover' && run.error && <Notice error>{run.error.message}</Notice>}
   </DialogContent></Dialog.Portal></Dialog.Root>
  </div>
 }
