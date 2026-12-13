@@ -42,4 +42,8 @@ assert.equal(state.jobs.length, 2)
 state.jobs[0].dismissed = false
 state.recovery = ['pending-application']
 assert.equal(await module.taskHistory.status().then(s => s.canClear), false)
+jobs.push(...Array.from({ length: 6 }, (_, index) => ({ id: 'later-' + index, kind: 'backup', status: 'succeeded' })))
+const visible = module.tasks().props.children
+assert.equal(visible.length, 5)
+assert.equal(visible[0].props.children[1].props.children[2], 'running')
 console.log('Built Backup module task-history contract passed')

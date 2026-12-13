@@ -97,6 +97,7 @@
   "checkHelp": "Read and verify all encrypted data. This may take time and wake the backup disks.",
   "runHelp": "Run this plan in the background, including its configured application downtime and retention rules.",
   "backup": "Create backup",
+  "queued": "Queued",
   "running": "Running",
   "succeeded": "Completed",
   "failed": "Failed",
