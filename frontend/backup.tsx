@@ -92,7 +92,8 @@ function Page() {
  const repository = params.get('repository') || query.data?.repositories[0]?.id || ''
  const snapshot = params.get('snapshot') || ''
  const folder = params.get('folder') || '/'
- const busy = !query.isSuccess || query.data?.jobs.some(j => j.status === 'running') || !!query.data?.recovery.length
+ const operationRunning = query.isSuccess && (query.data.jobs.some(j => j.status === 'running') || query.data.recovery.length > 0)
+ const busy = !query.isSuccess || operationRunning
  const updateParams = (values: Record<string, string>, pathname?: string) => {
   const next = new URLSearchParams(params)
   for (const [key, value] of Object.entries(values)) {
@@ -175,7 +176,7 @@ function Page() {
     </>}
     {part === 'snapshots' && <div className="backup-panel">
      <label>{tr('repository')}<select value={repository} onChange={e => updateParams({ repository: e.target.value, snapshot: '', folder: '' })}><option value="">{tr('choose')}</option>{query.data?.repositories.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></label>
-     {busy && <Notice>{tr('waitForOperation')}</Notice>}
+     {operationRunning && <Notice>{tr('waitForOperation')}</Notice>}
      {snapshots.isFetching && <Notice>{tr('loading')}</Notice>}{snapshots.error && <Notice error>{snapshots.error.message}</Notice>}
      {snapshots.data?.length === 0 && <p>{tr('noSnapshots')}</p>}
      <ul className="backup-list">{snapshots.data?.map(s => <li key={s.id}><div><strong>{new Date(s.time).toLocaleString(locale())}</strong><small>{s.id.slice(0, 12)}</small></div><div className="actions"><Button type="button" onClick={() => updateParams({ snapshot: s.id, folder: '/' })}>{tr('browse')}</Button><Button type="button" disabled={busy} onClick={() => { run.reset(); confirmAction({ kind: 'restore', repository, snapshot: s.id }) }}>{tr('restoreAll')}</Button><Button type="button" disabled={busy} onClick={() => { run.reset(); confirmAction({ kind: 'restoreApplications', repository, snapshot: s.id }) }}>{tr('restoreApplications')}</Button></div></li>)}</ul>
