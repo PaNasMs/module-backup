@@ -1,3 +1,4 @@
+import type { UseQueryResult } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import * as Dialog from '@radix-ui/react-dialog'
@@ -16,6 +17,20 @@ import './backup.css'
 
 registerTranslations('backup', { en, ru, uk })
 const tr = translator('backup')
+
+function ReadStatus({ query }: { query: UseQueryResult }) {
+  if (query.isPending) return <Notice>{tr('readLoading')}</Notice>
+  if (!query.error) return null
+  return (
+    <Notice error>
+      {tr(query.isRefetchError ? 'readStale' : 'readFailed')} {query.error.message}{' '}
+      <Button type='button' disabled={query.isFetching} onClick={() => void query.refetch()}>
+        {tr('retry')}
+      </Button>
+    </Notice>
+  )
+}
+
 type Repository = { id: string; name: string; path: string; provider: string }
 type RepositoryForm = { id: string; name: string; path: string; password: string; create: boolean; provider: string; grant: string }
 type Source = { kind: string; path: string }
@@ -77,7 +92,7 @@ function Page() {
  const repository = params.get('repository') || query.data?.repositories[0]?.id || ''
  const snapshot = params.get('snapshot') || ''
  const folder = params.get('folder') || '/'
- const busy = query.data?.jobs.some(j => j.status === 'running') || !!query.data?.recovery.length
+ const busy = !query.isSuccess || query.data?.jobs.some(j => j.status === 'running') || !!query.data?.recovery.length
  const updateParams = (values: Record<string, string>, pathname?: string) => {
   const next = new URLSearchParams(params)
   for (const [key, value] of Object.entries(values)) {
@@ -101,7 +116,8 @@ function Page() {
  const containers = useQuery({ queryKey: ['backup-containers'], queryFn: () => api<Container[]>('containers'), enabled: dialog === 'plan' && ['container', 'postgres', 'mysql'].includes(sourceKind), retry: false })
  const connections = useQuery({ queryKey: ['external-connections'], queryFn: () => request<{ id: string; provider: string; email: string }[]>('external/connections'), enabled: dialog === 'repository' && repoForm.provider !== 'local' })
  const linked = connections.data?.filter(c => c.provider === (repoForm.provider === 'drive' ? 'google' : repoForm.provider)) || []
- const selectedConnection = connection || linked[0]?.id || ''
+ const selectedConnection = connection ? linked.find(c => c.id === connection)?.id || '' : linked[0]?.id || ''
+ const canSaveRepository = keySaved && !!repoForm.password && (repoForm.provider === 'local' || (connections.isSuccess && !!selectedConnection && !!repoForm.grant))
  useEffect(() => {
   if (!repoBaselinePending || !connections.isSuccess || !repoBaseline) return
   const provider = repoBaseline.provider === 'drive' ? 'google' : repoBaseline.provider
@@ -132,8 +148,7 @@ function Page() {
    {part === 'repositories' && <Button type="button" className="primary" disabled={busy} onClick={() => openRepository(initialRepository())}>{tr('addRepository')}</Button>}
    <Button type="button" onClick={() => { refresh(); if (part === 'snapshots') void snapshots.refetch() }}>{tr('refresh')}</Button>
   </div></div>
-  {query.isPending && <Notice>{tr('loading')}</Notice>}
-  {query.error && <Notice error>{tr('unavailable')} {query.error.message}</Notice>}
+  <ReadStatus query={query} />
   {!!recovery.length && <Notice error>
    <div className="backup-path">{tr('applicationsNeedRecovery')}: {recovery.join(', ')}</div>
    {recoveryError && <p className="backup-path">{recoveryError.message} {tr((recoveryError as { status?: number }).status === 403 ? 'recoveryAccess' : 'recoveryRetry')}</p>}
@@ -149,13 +164,13 @@ function Page() {
    ]} />
    <section className="section-content backup-content" aria-label={tr(part)}>
     {part === 'plans' && query.data && <>
-     {!query.data.plans.length && <div className="backup-panel"><h2>{tr('noPlans')}</h2><p>{tr('noPlansHelp')}</p>{!query.data.repositories.length && <Button type="button" onClick={() => setPart('repositories')}>{tr('addRepository')}</Button>}</div>}
+     {query.isSuccess && !query.data.plans.length && <div className="backup-panel"><h2>{tr('noPlans')}</h2><p>{tr('noPlansHelp')}</p>{!query.data.repositories.length && <Button type="button" onClick={() => setPart('repositories')}>{tr('addRepository')}</Button>}</div>}
      {query.data.plans.map(p => <article className="backup-panel" key={p.id}><h2>{p.name}</h2><p>{query.data.repositories.find(r => r.id === p.repository)?.name}</p><ul>{p.sources.map((s, i) => <li key={i}>{tr(s.kind)}: <span className="backup-path">{s.path}</span></li>)}</ul>
       <p>{p.enabled && p.everyHours ? `${tr('nextRun')}: ${new Date(p.nextRun!).toLocaleString(locale())}` : tr('manualOnly')}</p>
       <div className="actions"><Button type="button" className="primary" disabled={busy} onClick={() => { run.reset(); confirmAction({ kind: 'backup', plan: p.id }) }}>{tr('run')}</Button><Button type="button" disabled={busy} onClick={() => openPlan(p)}>{tr('edit')}</Button></div></article>)}
     </>}
     {part === 'repositories' && query.data && <>
-     {!query.data.repositories.length && <div className="backup-panel"><h2>{tr('noRepositories')}</h2><p>{tr('repositoryHelp')}</p></div>}
+     {query.isSuccess && !query.data.repositories.length && <div className="backup-panel"><h2>{tr('noRepositories')}</h2><p>{tr('repositoryHelp')}</p></div>}
     {query.data.repositories.map(r => <article className="backup-panel" key={r.id}><h2>{r.name}</h2><p>{tr(r.provider || 'local')}</p><p className="backup-path">{r.path}</p><div className="actions"><Button type="button" onClick={() => updateParams({ repository: r.id, snapshot: '', folder: '' }, '/backup/snapshots')}>{tr('browse')}</Button><Button type="button" disabled={busy} onClick={() => openRepository({ id: r.id, name: r.name, path: r.path, provider: r.provider, password: '', create: false, grant: '' })}>{tr('reconnect')}</Button><Button type="button" disabled={busy} onClick={() => { run.reset(); confirmAction({ kind: 'check', repository: r.id }) }}>{tr('check')}</Button></div></article>)}
     </>}
     {part === 'snapshots' && <div className="backup-panel">
@@ -168,21 +183,21 @@ function Page() {
       {files.isFetching && <Notice>{tr('loading')}</Notice>}{files.error && <Notice error>{files.error.message}</Notice>}
       <ul className="backup-list">{files.data?.filter(n => n.path !== folder).map(n => <li key={n.path}><span className="backup-path">{n.name}</span><div className="actions">{n.type === 'dir' && <Button type="button" onClick={() => updateParams({ folder: n.path })}>{tr('open')}</Button>}<Button type="button" disabled={busy} onClick={() => { run.reset(); confirmAction({ kind: 'restore', repository, snapshot, path: n.path }) }}>{tr('restore')}</Button></div></li>)}</ul></>}
     </div>}
-    {part === 'history' && query.data && <div className="backup-panel"><h2>{tr('history')}</h2>{!query.data.jobs.length && <p>{tr('noHistory')}</p>}<ul className="backup-list">{query.data.jobs.slice().reverse().map(j => <li key={j.id}><div><strong>{tr(j.kind)} · {tr(j.status)}</strong><p>{new Date(j.started).toLocaleString(locale())} · {query.data.plans.find(p => p.id === j.plan)?.name || query.data.repositories.find(r => r.id === j.repository)?.name}</p>{j.status === 'running' && <p role="status">{tr(j.phase)}{j.kind === 'backup' && ['preparing', 'stoppingApplications'].includes(j.phase) && ` · ${tr('captureCancellation')}`}</p>}{j.error && <Notice error>{j.error}</Notice>}{j.destination && <p className="backup-path">{tr('destination')}: {j.destination}</p>}{j.file && <a href={`/api/v1/module-api/backup/download?job=${j.id}&path=${encodeURIComponent(j.file)}`}>{tr('download')}</a>}<small>{j.id}</small></div>{j.status === 'running' && <Button type="button" disabled={cancel.isPending || j.phase === 'cancelling' || j.phase === 'preparing' || j.phase === 'stoppingApplications'} onClick={() => cancel.mutate(j.id)}>{tr('cancelOperation')}</Button>}</li>)}</ul>{cancel.error && <Notice error>{cancel.error.message}</Notice>}</div>}
+    {part === 'history' && query.data && <div className="backup-panel"><h2>{tr('history')}</h2>{query.isSuccess && !query.data.jobs.length && <p>{tr('noHistory')}</p>}<ul className="backup-list">{query.data.jobs.slice().reverse().map(j => <li key={j.id}><div><strong>{tr(j.kind)} · {tr(j.status)}</strong><p>{new Date(j.started).toLocaleString(locale())} · {query.data.plans.find(p => p.id === j.plan)?.name || query.data.repositories.find(r => r.id === j.repository)?.name}</p>{j.status === 'running' && <p role="status">{tr(j.phase)}{j.kind === 'backup' && ['preparing', 'stoppingApplications'].includes(j.phase) && ` · ${tr('captureCancellation')}`}</p>}{j.error && <Notice error>{j.error}</Notice>}{j.destination && <p className="backup-path">{tr('destination')}: {j.destination}</p>}{j.file && <a href={`/api/v1/module-api/backup/download?job=${j.id}&path=${encodeURIComponent(j.file)}`}>{tr('download')}</a>}<small>{j.id}</small></div>{j.status === 'running' && <Button type="button" disabled={cancel.isPending || j.phase === 'cancelling' || j.phase === 'preparing' || j.phase === 'stoppingApplications'} onClick={() => cancel.mutate(j.id)}>{tr('cancelOperation')}</Button>}</li>)}</ul>{cancel.error && <Notice error>{cancel.error.message}</Notice>}</div>}
     {part === 'recovery' && <div className="backup-panel"><h2>{tr('recovery')}</h2><h3>{tr('workingDisk')}</h3><p>{tr('workingDiskHelp')}</p><p className="backup-path">{query.data?.workspace.path || '/var/lib/panasms-backup'}</p><Button type="button" disabled={busy} onClick={() => setPicker('workspace')}>{tr('chooseFolder')}</Button>{picker === 'workspace' && <FolderPicker policy="mount" onChoose={path => { setWorkspacePath(path); setPicker(null) }} />}{workspacePath && <><p className="backup-path">{workspacePath}</p><Button type="button" className="primary" disabled={workspace.isPending || busy} onClick={() => workspace.mutate(workspacePath)}>{tr('save')}</Button></>}{workspace.isPending && <Notice>{tr('saving')}</Notice>}{workspace.error && <Notice error>{workspace.error.message}</Notice>}<h3>{tr('recovery')}</h3><p>{tr('recoveryHelp')}</p><ol><li>{tr('recoveryStep1')}</li><li>{tr('recoveryStep2')}</li><li>{tr('recoveryStep3')}</li><li>{tr('recoveryStep4')}</li></ol><Notice>{tr('recoveryUnverified')}</Notice></div>}
    </section>
   </div>
   <Dialog.Root open={!!dialog} onOpenChange={open => { if (!open) { setDialog(null); setPicker(null) } }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><DialogContent className="settings-dialog" variant="form" intent="edit" dirty={dialog === 'plan' ? planDraft(plan, sourceKind, sourcePath) !== planBaseline : repositoryDirty} busy={save.isPending} message={tr('saving')}
    header={<><Dialog.Title>{tr(dialog === 'plan' ? 'plan' : 'repository')}</Dialog.Title><Dialog.Description>{tr(dialog === 'plan' ? 'planHelp' : 'repositoryHelp')}</Dialog.Description></>}
-   footer={!picker && <div className="actions"><Dialog.Close asChild><Button type="button" data-dialog-cancel>{tr('cancel')}</Button></Dialog.Close><Button className="primary" disabled={save.isPending || (dialog === 'repository' && (!keySaved || !repoForm.password || (repoForm.provider !== 'local' && !repoForm.grant)))} type="submit" form="backup-editor">{tr('save')}</Button></div>}>
-   {picker ? <><Button type="button" onClick={() => setPicker(null)}>{tr('back')}</Button><FolderPicker policy="mount" newFolder={picker === 'repository'} initialPath={picker === 'repository' ? repoForm.path : sourcePath} onChoose={path => { if (picker === 'repository') setRepoForm({ ...repoForm, path }); else setSourcePath(path); setPicker(null) }} /></> : dialog === 'repository' ? <form id="backup-editor" className="backup-form" onSubmit={event => { event.preventDefault(); save.mutate() }}>
+   footer={!picker && <div className="actions"><Dialog.Close asChild><Button type="button" data-dialog-cancel>{tr('cancel')}</Button></Dialog.Close><Button className="primary" disabled={!query.isSuccess || save.isPending || (dialog === 'repository' && (!canSaveRepository))} type="submit" form="backup-editor">{tr('save')}</Button></div>}>
+   {picker ? <><Button type="button" onClick={() => setPicker(null)}>{tr('back')}</Button><FolderPicker policy="mount" newFolder={picker === 'repository'} initialPath={picker === 'repository' ? repoForm.path : sourcePath} onChoose={path => { if (picker === 'repository') setRepoForm({ ...repoForm, path }); else setSourcePath(path); setPicker(null) }} /></> : dialog === 'repository' ? <form id="backup-editor" className="backup-form" onSubmit={event => { event.preventDefault(); if (query.isSuccess && canSaveRepository) save.mutate() }}>
     <label>{tr('name')}<input required value={repoForm.name} onChange={e => setRepoForm({ ...repoForm, name: e.target.value })} /></label>
     <label>{tr('provider')}<select disabled={!!repoForm.id} value={repoForm.provider} onChange={e => { setRepoForm({ ...repoForm, provider: e.target.value, path: '', grant: '' }); setConnection('') }}><option value="local">{tr('local')}</option><option value="drive">Google Drive</option><option value="dropbox">Dropbox</option><option value="github">{tr("github")}</option></select></label>
-    {repoForm.provider !== 'local' && <><label>{tr('account')}<select value={selectedConnection} onChange={e => { setConnection(e.target.value); setRepoForm({ ...repoForm, grant: '' }) }}>{linked.map(c => <option key={c.id} value={c.id}>{c.email}</option>)}</select></label>{!linked.length && <Link to="/profile/connections">{tr('connectAccount')}</Link>}{selectedConnection && !repoForm.grant && <ProviderConnect key={selectedConnection + repoForm.provider} providerId={repoForm.provider === 'drive' ? 'google' : repoForm.provider === 'github' ? 'github' : 'dropbox'} grant={{ connectionId: selectedConnection, consumer: 'backup', capability: repoForm.provider === 'drive' ? 'google-drive' : repoForm.provider === 'github' ? 'github-repositories' : 'dropbox-files' }} onComplete={grant => { if (grant) setRepoForm(current => ({ ...current, grant })) }} />}{repoForm.grant && <p>{tr('authorized')}</p>}</>}
+    {repoForm.provider !== 'local' && <><ReadStatus query={connections} /><label>{tr('account')}<select disabled={!connections.isSuccess || !linked.length} value={selectedConnection} onChange={e => { setConnection(e.target.value); setRepoForm({ ...repoForm, grant: '' }) }}>{!selectedConnection && <option value="">{tr('choose')}</option>}{linked.map(c => <option key={c.id} value={c.id}>{c.email}</option>)}</select></label>{connections.isSuccess && !linked.length && <Link to="/profile/connections">{tr('connectAccount')}</Link>}{connections.isSuccess && selectedConnection && !repoForm.grant && <ProviderConnect key={selectedConnection + repoForm.provider} providerId={repoForm.provider === 'drive' ? 'google' : repoForm.provider === 'github' ? 'github' : 'dropbox'} grant={{ connectionId: selectedConnection, consumer: 'backup', capability: repoForm.provider === 'drive' ? 'google-drive' : repoForm.provider === 'github' ? 'github-repositories' : 'dropbox-files' }} onComplete={grant => { if (grant) { setConnection(selectedConnection); setRepoForm(current => ({ ...current, grant })) } }} />}{repoForm.grant && <p>{tr('authorized')}</p>}</>}
     <label>{tr('repositoryFolder')}<input required value={repoForm.path} onChange={e => setRepoForm({ ...repoForm, path: e.target.value })} /></label>{repoForm.provider === 'local' ? <><Button type="button" onClick={() => setPicker('repository')}>{tr('chooseFolder')}</Button><p>{tr('networkHelp')} <Link to="/storage/mounts">{tr('storage')}</Link></p></> : <p>{tr(repoForm.provider === 'github' ? 'githubHelp' : 'cloudFolderHelp')}</p>}
     <label>{tr('mode')}<select disabled={!!repoForm.id} value={String(repoForm.create)} onChange={e => setRepoForm({ ...repoForm, create: e.target.value === 'true' })}><option value="true">{tr('createRepository')}</option><option value="false">{tr('importRepository')}</option></select></label>
     <label>{tr('password')}<input required minLength={8} type="password" autoComplete="new-password" value={repoForm.password} onChange={e => setRepoForm({ ...repoForm, password: e.target.value })} /></label><p>{tr('passwordHelp')}</p><label className="backup-check"><input type="checkbox" checked={keySaved} onChange={e => setKeySaved(e.target.checked)} />{tr('keySaved')}</label>
-   </form> : <form id="backup-editor" className="backup-form" onSubmit={event => { event.preventDefault(); save.mutate() }}>
+   </form> : <form id="backup-editor" className="backup-form" onSubmit={event => { event.preventDefault(); if (query.isSuccess) save.mutate() }}>
     <label>{tr('name')}<input required value={plan.name} onChange={e => setPlan({ ...plan, name: e.target.value })} /></label><label>{tr('repository')}<select required value={plan.repository} onChange={e => setPlan({ ...plan, repository: e.target.value })}><option value="">{tr('choose')}</option>{query.data?.repositories.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}</select></label>
     <h3>{tr('sources')}</h3><ul className="backup-list">{plan.sources.map((s, i) => <li key={i}><span>{tr(s.kind)}: <span className="backup-path">{s.path}</span></span><Button type="button" onClick={() => setPlan({ ...plan, sources: plan.sources.filter((_, index) => index !== i) })}>{tr('remove')}</Button></li>)}</ul>
     <label>{tr('sourceType')}<select value={sourceKind} onChange={e => { setSourceKind(e.target.value); setSourcePath('') }}>{['files', 'sqlite', 'container', 'postgres', 'mysql', 'platform'].map(k => <option key={k} value={k}>{tr(k)}</option>)}</select></label>
@@ -193,11 +208,13 @@ function Page() {
     <h3>{tr('schedule')}</h3><label>{tr('everyHours')}<input type="number" min="0" max="8760" value={plan.everyHours} onChange={e => setPlan({ ...plan, everyHours: Number(e.target.value) })} /></label><label className="backup-check"><input type="checkbox" checked={plan.enabled} onChange={e => setPlan({ ...plan, enabled: e.target.checked })} />{tr('scheduleEnabled')}</label>
     <h3>{tr('retention')}</h3><p>{tr('retentionHelp')}</p>{(['keepLast', 'keepDaily', 'keepWeekly'] as const).map(field => <label key={field}>{tr(field)}<input type="number" min={field === 'keepLast' ? 1 : 0} value={plan[field]} onChange={e => setPlan({ ...plan, [field]: Number(e.target.value) })} /></label>)}
    </form>}
+   <ReadStatus query={query} />
    {save.error && <Notice error>{save.error.message}</Notice>}
   </DialogContent></Dialog.Portal></Dialog.Root>
   <Dialog.Root open={!!confirm} onOpenChange={open => { if (!open) setConfirm(null) }}><Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><DialogContent className="settings-dialog" variant="compact" intent="confirm" busy={run.isPending} message={tr('starting')}
    header={<><Dialog.Title>{tr(confirm?.kind || 'backup')}</Dialog.Title><Dialog.Description>{tr(confirm?.kind === 'restoreApplications' ? 'restoreApplicationsHelp' : confirm?.kind === 'restore' ? 'restoreHelp' : confirm?.kind === 'check' ? 'checkHelp' : 'runHelp')}</Dialog.Description></>}
-   footer={<div className="actions"><Dialog.Close asChild><Button type="button" data-dialog-cancel>{tr('cancel')}</Button></Dialog.Close><Button type="button" className="primary" disabled={run.isPending} onClick={() => confirm && run.mutate(confirm)}>{tr(confirm?.kind || 'backup')}</Button></div>}>
+   footer={<div className="actions"><Dialog.Close asChild><Button type="button" data-dialog-cancel>{tr('cancel')}</Button></Dialog.Close><Button type="button" className="primary" disabled={run.isPending || !query.isSuccess} onClick={() => confirm && run.mutate(confirm)}>{tr(confirm?.kind || 'backup')}</Button></div>}>
+   <ReadStatus query={query} />
    <p className="backup-path">{confirm?.path || query.data?.plans.find(p => p.id === confirm?.plan)?.name || query.data?.repositories.find(r => r.id === confirm?.repository)?.name}</p>{confirm?.snapshot && <p>{confirm.snapshot.slice(0, 12)}</p>}{run.variables?.kind !== 'recover' && run.error && <Notice error>{run.error.message}</Notice>}
   </DialogContent></Dialog.Portal></Dialog.Root>
  </div>
