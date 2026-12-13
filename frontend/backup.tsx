@@ -4,7 +4,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { mdiBackupRestore, mdiCalendarClockOutline, mdiDatabaseOutline, mdiHistory, mdiFolderOutline, mdiShieldCheckOutline } from '@mdi/js'
 import { Button, DialogContent, FolderPicker, Icon, Notice, SectionNav } from '@panasms/ui'
-import { registerModule } from '@panasms/runtime'
+import { registerModule, type BackgroundIndicatorProps } from '@panasms/runtime'
 import { request } from '@panasms/client'
 import { ProviderConnect } from '@panasms/external'
 import { useRouteTab } from '@panasms/navigation'
@@ -33,14 +33,22 @@ const initialPlan = (): Plan => ({ name: '', repository: '', sources: [], everyH
 const initialRepository = (): RepositoryForm => ({ id: '', name: '', path: '', password: '', create: true, provider: 'local', grant: '' })
 const planDraft = (value: Plan, sourceKind: string, sourcePath: string) => JSON.stringify({ plan: value, sourceKind, sourcePath })
 
+const activeJob = (job: Job) => job.status === 'running' || job.status === 'queued'
 function Tasks() {
  const query = useQuery({ queryKey: key, queryFn: state, refetchInterval: 5000, retry: false })
- return <div className="backup-tasks">{query.data?.jobs.filter(j => !j.dismissed).slice(-5).reverse().map(j => <Link key={j.id} to="/backup/history"><Icon path={mdiBackupRestore} /><span>{tr(j.kind)} · {tr(j.status)}{j.status === 'running' && ` · ${tr(j.phase)}`}</span></Link>)}</div>
+ const jobs = (query.data?.jobs ?? []).slice().reverse()
+ const active = jobs.filter(activeJob)
+ const recent = jobs.filter(j => !j.dismissed && !activeJob(j)).slice(0, Math.max(0, 5 - active.length))
+ return <div className="backup-tasks">{[...active, ...recent].map(j => <Link key={j.id} to="/backup/history"><Icon path={mdiBackupRestore} /><span>{tr(j.kind)} · {tr(j.status)}{j.status === 'running' && ` · ${tr(j.phase)}`}</span></Link>)}</div>
 }
-function Indicator() {
+function Indicator({ reportActivity }: BackgroundIndicatorProps) {
  const previous = useRef<Record<string, string>>({})
  const query = useQuery({ queryKey: key, queryFn: state, refetchInterval: 5000, retry: false })
  useEffect(() => { for (const j of query.data?.jobs || []) { if (previous.current[j.id] === 'running' && j.status !== 'running') toast(`${tr(j.kind)} · ${tr(j.status)}`); previous.current[j.id] = j.status } }, [query.data])
+ useEffect(() => {
+   reportActivity?.((query.data?.jobs ?? []).filter(activeJob).map(j => ({ id: j.id })))
+ }, [reportActivity, query.data])
+ if (reportActivity) return null
  const job = query.data?.jobs.find(j => j.status === 'running')
  return job ? <Link to="/backup/history" aria-label={`${tr('title')}: ${tr(job.phase)}`}><Icon path={mdiBackupRestore} /><span>{tr(job.phase)}</span></Link> : null
 }

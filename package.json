@@ -1,7 +1,7 @@
 {
   "name": "@panasms/module-backup",
   "private": true,
-  "version": "0.1.9",
+  "version": "0.1.10",
   "type": "module",
   "scripts": {
     "build": "tsc && vite build",
@@ -15,7 +15,7 @@
     "react-router-dom": "^7.18.4"
   },
   "devDependencies": {
-    "@panasms/module-sdk": "https://github.com/PaNasMs/module-sdk/archive/2e68fe38261c626df5ec394d2a5b30dd1e3f454a.tar.gz",
+    "@panasms/module-sdk": "https://github.com/PaNasMs/module-sdk/archive/859b1c9be044db8dc11f897a859ac059924364b2.tar.gz",
     "@types/react": "^19.3.0",
     "typescript": "^5.9.3",
     "vite": "^8.3.0"
