@@ -43,6 +43,20 @@ type githubSnapshot struct {
 	Tags  []string `json:"tags"`
 }
 
+func setGithubMediaTypes(req *http.Request, binary bool) {
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if binary && req.Method == http.MethodGet {
+		req.Header.Set("Accept", "application/octet-stream")
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		contentType := "application/json"
+		if binary {
+			contentType = "application/octet-stream"
+		}
+		req.Header.Set("Content-Type", contentType)
+	}
+}
+
 func githubCall(ctx context.Context, r Repository, method, endpoint string, body []byte, binary bool) ([]byte, error) {
 	access, err := token(ctx, r)
 	if err != nil {
@@ -53,14 +67,8 @@ func githubCall(ctx context.Context, r Repository, method, endpoint string, body
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+access.AccessToken)
-	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if binary {
-		req.Header.Set("Accept", "application/octet-stream")
-		req.Header.Set("Content-Type", "application/octet-stream")
-	} else {
-		req.Header.Set("Content-Type", "application/json")
-	}
+	setGithubMediaTypes(req, binary)
 	client := &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(next *http.Request, via []*http.Request) error {
 		if len(via) > 4 || next.URL.Scheme != "https" {
 			return errors.New("Invalid GitHub asset redirect")

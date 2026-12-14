@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -408,5 +409,31 @@ func TestClearTaskHistoryRetainsRecoveryAndRollsBackOnWriteFailure(t *testing.T)
 	}
 	if e.State().Jobs[0].Dismissed {
 		t.Fatal("failed save hid the task")
+	}
+}
+
+func TestGithubMediaTypes(t *testing.T) {
+	for _, tc := range []struct {
+		method              string
+		binary              bool
+		accept, contentType string
+	}{
+		{http.MethodPost, true, "application/vnd.github+json", "application/octet-stream"},
+		{http.MethodGet, true, "application/octet-stream", ""},
+		{http.MethodPost, false, "application/vnd.github+json", "application/json"},
+		{http.MethodGet, false, "application/vnd.github+json", ""},
+	} {
+		var body io.Reader
+		if tc.method == http.MethodPost {
+			body = strings.NewReader("payload")
+		}
+		req, err := http.NewRequest(tc.method, "https://example.invalid", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setGithubMediaTypes(req, tc.binary)
+		if req.Header.Get("Accept") != tc.accept || req.Header.Get("Content-Type") != tc.contentType {
+			t.Errorf("%s binary=%t: %v", tc.method, tc.binary, req.Header)
+		}
 	}
 }
