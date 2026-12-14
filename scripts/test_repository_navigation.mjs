@@ -79,6 +79,7 @@ try {
         errors.push(message.text()) })
       const messages = JSON.parse(await readFile(resolve(root, 'frontend/locales', language + '.json'), 'utf8'))
       let recovery = []
+      const jobs = []
       const attempts = []
       let rejection = 0
       const requests = []
@@ -121,7 +122,7 @@ try {
           avatar: {}, wallpaper: {}, notifications: [], jobs: [],
           modules: { installed: [{ id: 'backup', title: 'Backup', version: '0.1.9', enabled: true, files: { 'ui/index.js': 'fixture' } }] },
           state: {
-            workspace: { path: '/workspace' }, plans: [], jobs: [], recovery,
+            workspace: { path: '/workspace' }, plans: [], jobs, recovery,
             repositories: [
               { id: 'alpha', name: 'alpha', path: '/alpha', provider: 'local' },
               { id: 'beta', name: 'beta', path: '/beta', provider: 'local' },
@@ -303,6 +304,16 @@ try {
         assert.match(attempts.at(-1).requestId, /^[0-9a-f]{32}$/)
         assert.deepEqual(attempts.at(-1), attempts.at(-2))
       }
+      const refresh = page.getByRole('button', { name: messages.refresh, exact: true })
+      const phase = page.locator('.backup-list p[aria-live="polite"][aria-atomic="true"]')
+      jobs.push({ id: 'recovery-job', kind: 'recover', status: 'running', phase: 'preparing', started: new Date().toISOString() })
+      await refresh.press('Enter')
+      await expect(phase).toHaveText(messages.preparing)
+      await expect(phase).not.toHaveAttribute('role', 'status')
+      jobs[0].phase = 'checking'
+      await refresh.press('Enter')
+      await expect(phase).toHaveText(messages.checking)
+      await expect(refresh).toBeFocused()
       await page.close()
       assert.deepEqual(unexpected, [])
       const coverage = language === 'en' && width === 1440
