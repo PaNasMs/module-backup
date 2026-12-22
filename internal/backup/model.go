@@ -26,10 +26,11 @@ type Repository struct {
 	RepositoryID string `json:"repositoryId"`
 }
 type Source struct {
-	Volumes map[string]string `json:"volumes,omitempty"`
-	Kind    string            `json:"kind"`
-	Path    string            `json:"path"`
-	Mount   string            `json:"mount,omitempty"`
+	Volumes     map[string]string  `json:"volumes,omitempty"`
+	Kind        string             `json:"kind"`
+	Path        string             `json:"path"`
+	Mount       string             `json:"mount,omitempty"`
+	Application *ApplicationSource `json:"application,omitempty"`
 }
 type Plan struct {
 	ID            string    `json:"id"`
@@ -57,6 +58,7 @@ type Job struct {
 	Started     time.Time  `json:"started"`
 	Finished    *time.Time `json:"finished,omitempty"`
 	Error       string     `json:"error,omitempty"`
+	ErrorCode   string     `json:"errorCode,omitempty"`
 	Snapshot    string     `json:"snapshot,omitempty"`
 	Destination string     `json:"destination,omitempty"`
 }
@@ -250,24 +252,15 @@ func (e *Engine) SavePlan(p Plan) (Plan, error) {
 				return p, errors.New("Choose a container ID or name")
 			}
 			if s.Kind == "container" {
+				if !p.AllowDowntime {
+					return p, errors.New("Application backup requires permission to stop the selected containers temporarily")
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				containers, _, inspectErr := e.inspect(ctx, s.Path)
+				err = e.pinApplication(ctx, s)
 				cancel()
-				if inspectErr != nil || len(containers) != 1 {
-					return p, errors.New("Application is unavailable")
+				if err != nil {
+					return p, err
 				}
-				s.Path = containers[0].ID
-				s.Volumes = map[string]string{}
-				for _, mount := range containers[0].Mounts {
-					identity, mountErr := e.mount(mount.Source)
-					if mountErr != nil {
-						return p, mountErr
-					}
-					s.Volumes[mount.Source] = identity
-				}
-			}
-			if s.Kind == "container" && !p.AllowDowntime {
-				return p, errors.New("Application backup requires permission to stop the selected containers temporarily")
 			}
 		case "platform":
 			s.Path = "platform"
@@ -302,4 +295,30 @@ func validContainer(s string) bool {
 		}
 	}
 	return true
+}
+
+func (e *Engine) rememberApplicationSources(p Plan) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := range e.state.Plans {
+		current := &e.state.Plans[i]
+		if current.ID != p.ID {
+			continue
+		}
+		for i, source := range p.Sources {
+			previous := current.Sources[i]
+			if source.Kind != "container" ||
+				(previous.Application != nil && previous.Path == source.Path && previous.Application.Name == source.Application.Name) {
+				continue
+			}
+			old := current.Sources
+			current.Sources = p.Sources
+			if err := e.save(); err != nil {
+				current.Sources = old
+				return err
+			}
+			return nil
+		}
+	}
+	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -163,6 +164,9 @@ func (e *Engine) finish(id string, err error) {
 		if err != nil {
 			j.Status = "failed"
 			j.Error = err.Error()
+			if j.Error == errApplicationReselect.Error() {
+				j.ErrorCode = "applicationReselect"
+			}
 			if errors.Is(err, context.Canceled) {
 				j.Status = "cancelled"
 			}
@@ -334,11 +338,15 @@ func (e *Engine) backup(ctx context.Context, j Job, p Plan, r Repository) (resul
 			unlock()
 		}
 	}()
+	p.Sources = slices.Clone(p.Sources)
 	paths, err := e.prepare(ctx, j, p, r, stage)
 	if err != nil {
 		return err
 	}
 	if err = e.RecoverApplications(); err != nil {
+		return err
+	}
+	if err = e.rememberApplicationSources(p); err != nil {
 		return err
 	}
 	unlock()

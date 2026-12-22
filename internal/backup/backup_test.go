@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -205,6 +207,224 @@ func TestFailedBackupDoesNotPruneAndRestartsApps(t *testing.T) {
 		t.Fatal("app not restarted")
 	}
 }
+
+func TestApplicationBackupFollowsOnlyVerifiedService(t *testing.T) {
+	tests := []struct {
+		name        string
+		change      string
+		expectError bool
+	}{
+		{name: "recreated service"},
+		{name: "mount inventory reordered", change: "mountOrder"},
+		{name: "different project with same name", change: "project", expectError: true},
+		{name: "duplicate replica", change: "duplicate", expectError: true},
+		{name: "different replica", change: "replica", expectError: true},
+		{name: "restored copy", change: "restored", expectError: true},
+		{name: "one-off container", change: "one-off", expectError: true},
+		{name: "external compose project", change: "unmanaged", expectError: true},
+		{name: "changed source", change: "source", expectError: true},
+		{name: "changed destination", change: "destination", expectError: true},
+		{name: "changed read-only mode", change: "mode", expectError: true},
+		{name: "changed propagation mode", change: "propagation", expectError: true},
+		{name: "changed volume name", change: "volumeName", expectError: true},
+		{name: "recreated volume with same name", change: "volumeCreated", expectError: true},
+		{name: "replaced filesystem", change: "filesystem", expectError: true},
+		{name: "replaced mount directory", change: "inode", expectError: true},
+		{name: "legacy original still present", change: "legacyPresent"},
+		{name: "legacy original gone", change: "legacyGone", expectError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := engine(t)
+			ctx := context.Background()
+			originalID, nextID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+			sourcePath := t.TempDir()
+			mounts := []ContainerMount{
+				{Type: "bind", Source: sourcePath, Destination: "/data", RW: true, Propagation: "rprivate"},
+				{Type: "volume", Name: "app-volume", Driver: "local", Source: t.TempDir(), Destination: "/config", RW: true},
+			}
+			labels := map[string]string{
+				"com.panasms.project-id":              "project-1",
+				"com.docker.compose.project":          "app",
+				"com.docker.compose.service":          "web",
+				"com.docker.compose.container-number": "1",
+			}
+			type dockerInspect struct {
+				Container
+				Config struct{ Labels map[string]string }
+			}
+			original := dockerInspect{Container: Container{ID: originalID, Name: "/app-web-1", Mounts: mounts}}
+			original.Config.Labels = labels
+			containers := []dockerInspect{original}
+			filesystem := "original filesystem"
+			e.mount = func(string) (string, error) { return filesystem, nil }
+			volumeCreated := "2026-12-22T13:00:00Z"
+			var exports []string
+			var stopped, restarted string
+			e.run = func(_ context.Context, _ io.Writer, name string, args ...string) ([]byte, error) {
+				if name == "cp" {
+					return nil, nil
+				}
+				if name != "docker" {
+					t.Fatalf("unexpected command %s %v", name, args)
+				}
+				switch args[0] {
+				case "ps":
+					var ids []string
+					for _, c := range containers {
+						ids = append(ids, c.ID)
+					}
+					return []byte(strings.Join(ids, "\n")), nil
+				case "inspect":
+					var results []dockerInspect
+					for _, ref := range args[3:] {
+						for _, c := range containers {
+							if c.ID == ref {
+								results = append(results, c)
+							}
+						}
+					}
+					return json.Marshal(results)
+				case "volume":
+					return json.Marshal([]map[string]string{{
+						"Name": args[2], "Driver": "local", "Mountpoint": mounts[1].Source, "CreatedAt": volumeCreated,
+					}})
+				case "stop":
+					stopped = args[3]
+					for i := range containers {
+						if containers[i].ID == stopped {
+							containers[i].State.Running = false
+						}
+					}
+					return nil, nil
+				case "start":
+					restarted = args[1]
+					return nil, nil
+				case "container":
+					exports = append(exports, args[2])
+					return nil, nil
+				case "image":
+					return nil, nil
+				}
+				t.Fatalf("unexpected docker command %v", args)
+				return nil, nil
+			}
+			repo := Repository{ID: "test", Path: t.TempDir()}
+			e.state.Repositories = []Repository{repo}
+			savedPlan, err := e.SavePlan(Plan{
+				Name: "Application backup", Repository: repo.ID, KeepLast: 1, AllowDowntime: true,
+				Sources: []Source{{Kind: "container", Path: originalID}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := savedPlan.Sources[0]
+			if stored.Application.Service.ProjectID != labels["com.panasms.project-id"] || stored.Application.Name != "app-web-1" {
+				t.Fatal(stored.Application)
+			}
+			next := original
+			next.ID, next.Name = nextID, "/replacement"
+			next.Config.Labels = maps.Clone(labels)
+			next.Mounts = slices.Clone(mounts)
+			containers = []dockerInspect{next}
+			switch tt.change {
+			case "":
+				next.State.Running = true
+			case "mountOrder":
+				slices.Reverse(next.Mounts)
+			case "project":
+				next.Config.Labels["com.panasms.project-id"] = "project-2"
+			case "duplicate":
+				duplicate := next
+				duplicate.ID = strings.Repeat("c", 64)
+				containers = append(containers, duplicate)
+			case "replica":
+				next.Config.Labels["com.docker.compose.container-number"] = "2"
+			case "restored":
+				next.Config.Labels[restoredLabel] = "true"
+			case "one-off":
+				next.Config.Labels["com.docker.compose.oneoff"] = "True"
+			case "unmanaged":
+				delete(next.Config.Labels, "com.panasms.project-id")
+			case "source":
+				next.Mounts[0].Source = t.TempDir()
+			case "destination":
+				next.Mounts[0].Destination = "/different"
+			case "mode":
+				next.Mounts[0].RW = false
+			case "propagation":
+				next.Mounts[0].Propagation = "rshared"
+			case "volumeName":
+				next.Mounts[1].Name = "other-volume"
+			case "volumeCreated":
+				volumeCreated = "2026-12-23T13:00:00Z"
+			case "filesystem":
+				filesystem = "replacement filesystem"
+			case "inode":
+				if err := os.Rename(sourcePath, sourcePath+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(sourcePath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "legacyPresent", "legacyGone":
+				e.state.Plans[0].Sources[0] = Source{
+					Kind: "container", Path: originalID,
+					Volumes: map[string]string{sourcePath: filesystem, mounts[1].Source: filesystem},
+				}
+				if tt.change == "legacyPresent" {
+					next = original
+				}
+			}
+			containers[0] = next
+			plan := e.State().Plans[0]
+			_, err = e.prepare(ctx, Job{ID: "test"}, plan, repo, t.TempDir())
+			if tt.expectError {
+				if !errors.Is(err, errApplicationReselect) || stopped != "" || len(exports) != 0 || e.State().Plans[0].Sources[0].Path != originalID {
+					t.Fatalf("unverified capture: err=%v, exports=%v, source=%v", err, exports, e.State().Plans[0].Sources[0])
+				}
+				return
+			}
+			if err != nil || len(exports) != 1 || exports[0] != next.ID {
+				t.Fatalf("err=%v, exports=%v", err, exports)
+			}
+			if tt.change == "" {
+				if stopped != next.ID || !slices.Equal(e.State().Recovery, []string{next.ID}) {
+					t.Fatalf("wrong container in restart journal: stopped=%s, recovery=%v", stopped, e.State().Recovery)
+				}
+				if err = e.RecoverApplications(); err != nil || restarted != next.ID || len(e.State().Recovery) != 0 {
+					t.Fatalf("restart failed: err=%v, restarted=%s, recovery=%v", err, restarted, e.State().Recovery)
+				}
+			}
+			if err = e.rememberApplicationSources(plan); err != nil {
+				t.Fatal(err)
+			}
+			reloaded, err := New(e.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored = reloaded.State().Plans[0].Sources[0]
+			if stored.Path != next.ID || stored.Application.Name != strings.TrimPrefix(next.Name, "/") || len(stored.Volumes) != 0 {
+				t.Fatal(stored)
+			}
+		})
+	}
+}
+
+func TestRestoreApplicationLabels(t *testing.T) {
+	labels := isolatedRestoreLabels(map[string]any{
+		"com.docker.compose.project": "app",
+		"com.docker.compose.service": "web",
+		"com.panasms.project-id":     "project-1",
+		"com.panasms.web-port":       "8080",
+		restoredLabel:                "false",
+		"org.example.description":    "Web app",
+	})
+	if !maps.Equal(labels, map[string]string{restoredLabel: "true", "org.example.description": "Web app"}) {
+		t.Fatal(labels)
+	}
+}
+
 func TestSQLiteOnlineBackupIncludesWAL(t *testing.T) {
 	e := engine(t)
 	source := filepath.Join(t.TempDir(), "source.db")

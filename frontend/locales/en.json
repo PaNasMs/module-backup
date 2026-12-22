@@ -69,6 +69,7 @@
   "password": "Encryption password",
   "passwordHelp": "Use at least eight characters. This password is needed to recover data after losing the NAS. It cannot be recovered from the encrypted archive.",
   "keySaved": "I have stored this password outside the NAS.",
+  "applicationReselect": "Backup could not verify the selected application and its storage. Edit the backup plan and reselect the intended container.",
   "sources": "Sources",
   "sourceType": "Source type",
   "sourcePath": "Source path",
