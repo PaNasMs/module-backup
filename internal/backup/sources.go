@@ -174,7 +174,7 @@ func (e *Engine) pinApplication(ctx context.Context, s *Source) error {
 	}
 	s.Path = list[0].ID
 	s.Application = app
-	s.Volumes = nil
+	s.Volumes = app.legacyVolumes()
 	return nil
 }
 
@@ -206,11 +206,16 @@ func (a *ApplicationSource) matches(source Source) bool {
 	if source.Application != nil {
 		return a.Service == source.Application.Service && slices.Equal(a.Mounts, source.Application.Mounts)
 	}
+	return maps.Equal(a.legacyVolumes(), source.Volumes)
+}
+
+// Keep the filesystem map readable when a module update is rolled back.
+func (a *ApplicationSource) legacyVolumes() map[string]string {
 	legacy := make(map[string]string, len(a.Mounts))
 	for _, mount := range a.Mounts {
 		legacy[mount.Source] = mount.Filesystem
 	}
-	return maps.Equal(legacy, source.Volumes)
+	return legacy
 }
 func (e *Engine) RecoverApplications() error {
 	e.mu.Lock()
@@ -319,7 +324,7 @@ func (e *Engine) prepare(ctx context.Context, j Job, p Plan, r Repository, stage
 					}
 				}
 			}
-			source.Path, source.Application, source.Volumes = c.ID, app, nil
+			source.Path, source.Application, source.Volumes = c.ID, app, app.legacyVolumes()
 		}
 		if err = atomicFile(filepath.Join(stage, "containers.json"), raw); err != nil {
 			return nil, err

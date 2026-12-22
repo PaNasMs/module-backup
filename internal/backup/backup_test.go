@@ -319,6 +319,9 @@ func TestApplicationBackupFollowsOnlyVerifiedService(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored := savedPlan.Sources[0]
+			if !maps.Equal(stored.Volumes, map[string]string{sourcePath: filesystem, mounts[1].Source: filesystem}) {
+				t.Fatal(stored.Volumes)
+			}
 			if stored.Application.Service.ProjectID != labels["com.panasms.project-id"] || stored.Application.Name != "app-web-1" {
 				t.Fatal(stored.Application)
 			}
@@ -404,10 +407,19 @@ func TestApplicationBackupFollowsOnlyVerifiedService(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored = reloaded.State().Plans[0].Sources[0]
-			if stored.Path != next.ID || stored.Application.Name != strings.TrimPrefix(next.Name, "/") || len(stored.Volumes) != 0 {
+			if stored.Path != next.ID || stored.Application.Name != strings.TrimPrefix(next.Name, "/") || !maps.Equal(stored.Volumes, map[string]string{sourcePath: filesystem, mounts[1].Source: filesystem}) {
 				t.Fatal(stored)
 			}
 		})
+	}
+}
+
+func TestResultPersistenceFailureOverridesReselect(t *testing.T) {
+	e := &Engine{root: filepath.Join(t.TempDir(), "missing")}
+	e.state.Jobs = []Job{{ID: "failed"}}
+	e.finish("failed", errApplicationReselect)
+	if j := e.state.Jobs[0]; j.ErrorCode != "" || !strings.Contains(j.Error, "Cannot persist") {
+		t.Fatal(j)
 	}
 }
 

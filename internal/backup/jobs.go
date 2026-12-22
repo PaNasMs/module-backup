@@ -182,6 +182,7 @@ func (e *Engine) finish(id string, err error) {
 		for i := range e.state.Jobs {
 			if e.state.Jobs[i].ID == id {
 				e.state.Jobs[i].Status = "failed"
+				e.state.Jobs[i].ErrorCode = ""
 				e.state.Jobs[i].Error = "Cannot persist the operation result; inspect storage before retrying"
 			}
 		}
