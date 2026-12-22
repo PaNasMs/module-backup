@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -27,12 +31,60 @@ type Container struct {
 		ExitCode int  `json:"ExitCode"`
 		Paused   bool `json:"Paused"`
 	} `json:"State"`
-	Mounts []struct {
-		Type        string `json:"Type"`
-		Source      string `json:"Source"`
-		Destination string `json:"Destination"`
-		RW          bool   `json:"RW"`
-	} `json:"Mounts"`
+	Mounts []ContainerMount `json:"Mounts"`
+	labels map[string]string
+}
+
+type ContainerMount struct {
+	Type        string `json:"Type"`
+	Name        string `json:"Name,omitempty"`
+	Driver      string `json:"Driver,omitempty"`
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
+	Mode        string `json:"Mode"`
+	RW          bool   `json:"RW"`
+	Propagation string `json:"Propagation"`
+}
+
+type ApplicationSource struct {
+	Name    string             `json:"name"`
+	Service ComposeService     `json:"service,omitzero"`
+	Mounts  []ApplicationMount `json:"mounts"`
+}
+
+type ComposeService struct {
+	ProjectID string `json:"projectId"`
+	Project   string `json:"project"`
+	Service   string `json:"service"`
+	Replica   int    `json:"replica"`
+}
+
+type ApplicationMount struct {
+	ContainerMount
+	Filesystem    string `json:"filesystem"`
+	Inode         uint64 `json:"inode"`
+	VolumeCreated string `json:"volumeCreated,omitempty"`
+}
+
+const restoredLabel = "com.panasms.restored"
+
+var errApplicationReselect = errors.New("Backup could not verify the selected application and its storage. Edit the backup plan and reselect the intended container")
+
+func (c Container) composeService() ComposeService {
+	if strings.EqualFold(c.labels[restoredLabel], "true") || strings.EqualFold(c.labels["com.docker.compose.oneoff"], "true") {
+		return ComposeService{}
+	}
+	replica, err := strconv.Atoi(c.labels["com.docker.compose.container-number"])
+	service := ComposeService{
+		ProjectID: c.labels["com.panasms.project-id"],
+		Project:   c.labels["com.docker.compose.project"],
+		Service:   c.labels["com.docker.compose.service"],
+		Replica:   replica,
+	}
+	if err != nil || replica < 1 || service.ProjectID == "" || service.Project == "" || service.Service == "" {
+		return ComposeService{}
+	}
+	return service
 }
 
 func (e *Engine) inspect(ctx context.Context, names ...string) ([]Container, []byte, error) {
@@ -41,9 +93,19 @@ func (e *Engine) inspect(ctx context.Context, names ...string) ([]Container, []b
 	if err != nil {
 		return nil, nil, err
 	}
-	var list []Container
-	if err = json.Unmarshal(raw, &list); err != nil {
+	var results []struct {
+		Container
+		Config struct {
+			Labels map[string]string
+		}
+	}
+	if err = json.Unmarshal(raw, &results); err != nil {
 		return nil, nil, err
+	}
+	list := make([]Container, 0, len(results))
+	for _, entry := range results {
+		entry.Container.labels = entry.Config.Labels
+		list = append(list, entry.Container)
 	}
 	return list, raw, nil
 }
@@ -58,6 +120,102 @@ func (e *Engine) Containers(ctx context.Context) ([]Container, error) {
 	}
 	list, _, err := e.inspect(ctx, ids...)
 	return list, err
+}
+
+func (e *Engine) identifyApplication(ctx context.Context, c Container) (*ApplicationSource, error) {
+	a := &ApplicationSource{
+		Name:    strings.TrimPrefix(c.Name, "/"),
+		Service: c.composeService(),
+		Mounts:  make([]ApplicationMount, 0, len(c.Mounts)),
+	}
+	for _, m := range c.Mounts {
+		if m.Type != "bind" && (m.Type != "volume" || m.Driver != "local" || m.Name == "") {
+			return nil, errors.New("Only bind mounts and local Docker volumes are supported")
+		}
+		if err := cleanPath(m.Source); err != nil {
+			return nil, err
+		}
+		filesystem, err := e.mount(m.Source)
+		if err != nil || filesystem == "" {
+			return nil, errors.New("Application storage could not be identified")
+		}
+		info, err := os.Stat(m.Source)
+		if err != nil {
+			return nil, err
+		}
+		mount := ApplicationMount{ContainerMount: m, Filesystem: filesystem, Inode: info.Sys().(*syscall.Stat_t).Ino}
+		if m.Type == "volume" {
+			raw, err := e.run(ctx, nil, "docker", "volume", "inspect", m.Name)
+			var volumes []struct {
+				Name, Driver, Mountpoint, CreatedAt string
+			}
+			if err != nil || json.Unmarshal(raw, &volumes) != nil || len(volumes) != 1 ||
+				volumes[0].Name != m.Name || volumes[0].Driver != m.Driver || volumes[0].Mountpoint != m.Source {
+				return nil, errors.New("Application volume could not be identified")
+			}
+			mount.VolumeCreated = volumes[0].CreatedAt
+		}
+		a.Mounts = append(a.Mounts, mount)
+	}
+	slices.SortFunc(a.Mounts, func(a, b ApplicationMount) int {
+		return strings.Compare(a.Destination, b.Destination)
+	})
+	return a, nil
+}
+
+func (e *Engine) pinApplication(ctx context.Context, s *Source) error {
+	list, _, err := e.inspect(ctx, s.Path)
+	if err != nil || len(list) != 1 || !snapshotID(list[0].ID) || (snapshotID(s.Path) && list[0].ID != s.Path) {
+		return errApplicationReselect
+	}
+	app, err := e.identifyApplication(ctx, list[0])
+	if err != nil {
+		return err
+	}
+	s.Path = list[0].ID
+	s.Application = app
+	s.Volumes = app.legacyVolumes()
+	return nil
+}
+
+func applicationID(source Source, inventory []Container) (string, error) {
+	for _, c := range inventory {
+		if c.ID == source.Path {
+			return c.ID, nil
+		}
+	}
+	if source.Application == nil || source.Application.Service == (ComposeService{}) {
+		return "", errApplicationReselect
+	}
+	id := ""
+	for _, c := range inventory {
+		if c.composeService() == source.Application.Service {
+			if id != "" {
+				return "", errApplicationReselect
+			}
+			id = c.ID
+		}
+	}
+	if id == "" {
+		return "", errApplicationReselect
+	}
+	return id, nil
+}
+
+func (a *ApplicationSource) matches(source Source) bool {
+	if source.Application != nil {
+		return a.Service == source.Application.Service && slices.Equal(a.Mounts, source.Application.Mounts)
+	}
+	return maps.Equal(a.legacyVolumes(), source.Volumes)
+}
+
+// Keep the filesystem map readable when a module update is rolled back.
+func (a *ApplicationSource) legacyVolumes() map[string]string {
+	legacy := make(map[string]string, len(a.Mounts))
+	for _, mount := range a.Mounts {
+		legacy[mount.Source] = mount.Filesystem
+	}
+	return legacy
 }
 func (e *Engine) RecoverApplications() error {
 	e.mu.Lock()
@@ -114,56 +272,44 @@ source.close()
 
 func (e *Engine) prepare(ctx context.Context, j Job, p Plan, r Repository, stage string) ([]string, error) {
 	paths := []string{}
-	names := []string{}
-	for _, s := range p.Sources {
-		if s.Kind == "container" {
-			names = append(names, s.Path)
+	var applicationSources []int
+	for i, source := range p.Sources {
+		if source.Kind == "container" {
+			applicationSources = append(applicationSources, i)
 		}
 	}
-	if len(names) > 0 {
+	if len(applicationSources) > 0 {
 		if !p.AllowDowntime {
 			return nil, errors.New("Application downtime was not approved")
-		}
-		selected, raw, err := e.inspect(ctx, names...)
-		if err != nil {
-			return nil, err
-		}
-		if len(selected) != len(names) {
-			return nil, errors.New("Application inventory changed")
 		}
 		all, err := e.Containers(ctx)
 		if err != nil {
 			return nil, err
 		}
-		selectedIDs := map[string]bool{}
-		for _, c := range selected {
-			selectedIDs[c.ID] = true
+		ids := make([]string, 0, len(applicationSources))
+		selectedIDs := make(map[string]bool, len(applicationSources))
+		for _, i := range applicationSources {
+			id, resolveErr := applicationID(p.Sources[i], all)
+			if resolveErr != nil || !snapshotID(id) || selectedIDs[id] {
+				return nil, errApplicationReselect
+			}
+			ids = append(ids, id)
+			selectedIDs[id] = true
 		}
-		for _, c := range selected {
+		selected, raw, err := e.inspect(ctx, ids...)
+		if err != nil || len(selected) != len(ids) {
+			return nil, errApplicationReselect
+		}
+		for i, c := range selected {
+			source := &p.Sources[applicationSources[i]]
+			app, identifyErr := e.identifyApplication(ctx, c)
+			if c.ID != ids[i] || identifyErr != nil || !app.matches(*source) {
+				return nil, errApplicationReselect
+			}
 			if c.State.Paused {
 				return nil, errors.New("Resume paused containers before creating an application backup")
 			}
-			expected := map[string]string{}
-			for _, source := range p.Sources {
-				if source.Kind == "container" && source.Path == c.ID {
-					expected = source.Volumes
-				}
-			}
-			if len(expected) != len(c.Mounts) {
-				return nil, errors.New("Application mounts changed; review the backup plan")
-			}
 			for _, m := range c.Mounts {
-				current, mountErr := e.mount(m.Source)
-				if mountErr != nil || expected[m.Source] == "" || current != expected[m.Source] {
-					return nil, errors.New("Application storage changed or disconnected")
-				}
-
-				if m.Type != "bind" && m.Type != "volume" {
-					return nil, errors.New("Only bind mounts and local Docker volumes are supported")
-				}
-				if err = cleanPath(m.Source); err != nil {
-					return nil, err
-				}
 				if within(r.Path, m.Source) || within(m.Source, r.Path) || within(e.root, m.Source) || within(m.Source, e.root) || within(e.workRoot(), m.Source) || within(m.Source, e.workRoot()) || m.Source == "/" {
 					return nil, errors.New("Application storage overlaps the backup repository or system working directory")
 				}
@@ -177,8 +323,8 @@ func (e *Engine) prepare(ctx context.Context, j Job, p Plan, r Repository, stage
 						}
 					}
 				}
-
 			}
+			source.Path, source.Application, source.Volumes = c.ID, app, app.legacyVolumes()
 		}
 		if err = atomicFile(filepath.Join(stage, "containers.json"), raw); err != nil {
 			return nil, err
@@ -203,7 +349,7 @@ func (e *Engine) prepare(ctx context.Context, j Job, p Plan, r Repository, stage
 		}
 		for _, c := range selected {
 			stopped, _, inspectErr := e.inspect(ctx, c.ID)
-			if inspectErr != nil || len(stopped) != 1 || stopped[0].State.Running || stopped[0].State.ExitCode == 137 {
+			if inspectErr != nil || len(stopped) != 1 || stopped[0].ID != c.ID || stopped[0].State.Running || stopped[0].State.ExitCode == 137 {
 				return nil, errors.New("Application did not stop")
 			}
 			if err = e.capture(ctx, filepath.Join(stage, "rootfs-"+c.ID+".tar"), "docker", "container", "export", c.ID); err != nil {
@@ -273,18 +419,15 @@ func (e *Engine) prepare(ctx context.Context, j Job, p Plan, r Repository, stage
 			}
 		}
 	}
-	for _, source := range p.Sources {
-		if source.Kind == "container" {
-			for path, original := range source.Volumes {
-				current, mountErr := e.mount(path)
-				if mountErr != nil || current != original {
-					return nil, errors.New("Application storage changed during capture")
-				}
-			}
-			current, _, inspectErr := e.inspect(ctx, source.Path)
-			if inspectErr != nil || len(current) != 1 || current[0].State.Running {
-				return nil, errors.New("Application restarted during capture; consistency cannot be guaranteed")
-			}
+	for _, i := range applicationSources {
+		source := p.Sources[i]
+		current, _, inspectErr := e.inspect(ctx, source.Path)
+		if inspectErr != nil || len(current) != 1 || current[0].ID != source.Path || current[0].State.Running {
+			return nil, errors.New("Application changed or restarted during capture. Backup stopped because data consistency could not be verified")
+		}
+		app, identifyErr := e.identifyApplication(ctx, current[0])
+		if identifyErr != nil || !app.matches(source) {
+			return nil, errApplicationReselect
 		}
 	}
 	return paths, nil

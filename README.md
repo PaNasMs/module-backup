@@ -32,9 +32,19 @@ requires an account with write access to its private draft releases.
 
 Application and platform capture use the exclusive PaNasMs maintenance lock.
 Other active NAS jobs must finish first. Application restart intent is journaled
-before stopping a container and recovered after module restart. Container IDs and
-volume identities are pinned in the plan. Do not modify selected data with tools
-outside PaNasMs during the consistency capture.
+before stopping a container and recovered after module restart. Backup pins each
+selected container ID and the identity, destination and mode of each mount.
+
+After PaNasMs Containers recreates a managed Compose container, Backup can
+follow it if exactly one container matches the saved project ID, service and
+replica, and all mounts match. Backup updates the plan after verifying the
+replacement and capturing its data. Standalone and external Compose containers
+use their original container IDs. Older plans gain mount details while the
+original container is available. If Backup cannot verify a replacement or the
+storage changes, edit the plan and reselect the intended container before
+running it again.
+
+Keep tools outside PaNasMs from writing to the selected storage during capture.
 
 Intervals are measured in hours; zero means manual runs. Overdue enabled plans
 run after the NAS returns. Jobs are serialized. Retention keeps the union of last,
@@ -55,10 +65,10 @@ module's normal restore action.
 
 Application restoration recreates separate stopped containers with restored
 writable filesystems and volumes. Network access, automatic restart and published
-ports are disabled. Review the copies in Containers before starting; hardware,
-privileged workloads, Compose orchestration and external services need separate
-review. Partial restored files and created containers remain available after an
-error; they are not silently deleted.
+ports are disabled. Each copy gets a restore marker and runs independently of the
+original project. Review hardware, privileges and access to external services
+before starting the copy. Partial restored files and created containers remain
+available after an error.
 
 A platform backup is **not a bootable disk image**. On a replacement installation,
 install the same OS/PaNasMs version, reconnect the repository, verify it and restore

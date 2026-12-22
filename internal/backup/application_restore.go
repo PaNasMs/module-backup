@@ -133,6 +133,7 @@ func (e *Engine) restoreApplications(ctx context.Context, j Job) error {
 		}
 		config := c.Config
 		config["Image"] = imageID
+		config["Labels"] = isolatedRestoreLabels(config["Labels"])
 		config["HostConfig"] = map[string]any{"NetworkMode": "none", "RestartPolicy": map[string]string{"Name": "no"}, "Mounts": binds}
 		delete(config, "NetworkingConfig")
 		name := "restored-" + strings.TrimPrefix(c.Name, "/") + "-" + j.ID[:8]
@@ -152,4 +153,18 @@ func (e *Engine) restoreApplications(ctx context.Context, j Job) error {
 		}
 	}
 	return nil
+}
+
+func isolatedRestoreLabels(value any) map[string]string {
+	labels := map[string]string{restoredLabel: "true"}
+	original, _ := value.(map[string]any)
+	for key, value := range original {
+		if strings.HasPrefix(key, "com.docker.compose.") || strings.HasPrefix(key, "com.panasms.") {
+			continue
+		}
+		if text, ok := value.(string); ok {
+			labels[key] = text
+		}
+	}
+	return labels
 }
